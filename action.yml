@@ -1,0 +1,117 @@
+name: portal check
+description: Checks a pull request against the spec in architecture/*.c4 and keeps one comment on it up to date.
+author: Myrstack AB
+branding:
+  icon: check-square
+  color: blue
+
+inputs:
+  version:
+    description: Version of @getportal-build/check to run (npm). Pin it; each version is a change to what the check reports.
+    default: "0.1.0"
+  base:
+    description: Branch or commit to compare with. Defaults to origin/<the pull request's base branch>.
+    default: ""
+  fail-on-findings:
+    description: Fail the job when the check finds something to look at (exit code 2).
+    default: "false"
+  comment:
+    description: Post the result as a pull request comment, and update it on each push.
+    default: "true"
+  github-token:
+    description: Token for the comment. The job's GITHUB_TOKEN needs `pull-requests write`.
+    default: ${{ github.token }}
+  upload:
+    description: Also send portal what the check read, for a repo without the GitHub App (--upload). The job needs `permissions id-token write`.
+    default: "false"
+
+outputs:
+  exit-code:
+    description: "0 nothing to act on, 2 something to look at, 1 the check couldn't run."
+    value: ${{ steps.check.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch the base branch
+      shell: bash
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        set -euo pipefail
+        # The check needs history back to where the branch started (actions/checkout with fetch-depth: 0).
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          git fetch --no-tags --quiet --unshallow origin
+        fi
+        if [ -n "$BASE_REF" ]; then
+          git fetch --no-tags --quiet origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+        fi
+
+    - name: Run portal check
+      id: check
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        BASE: ${{ inputs.base }}
+        BASE_REF: ${{ github.base_ref }}
+        UPLOAD: ${{ inputs.upload }}
+      run: |
+        set -uo pipefail
+        base="${BASE:-${BASE_REF:+origin/$BASE_REF}}"
+        upload=""
+        if [ "$UPLOAD" = "true" ]; then upload="--upload"; fi
+        out="$RUNNER_TEMP/portal-check.md"
+        log="$RUNNER_TEMP/portal-check.log"
+        npx --yes "@getportal-build/check@${VERSION}" ${base:+"$base"} ${upload:+"$upload"} > "$out" 2> "$log"
+        code=$?
+        echo "::group::portal check log"; cat "$log"; echo "::endgroup::"
+        cat "$out"
+        cat "$out" >> "$GITHUB_STEP_SUMMARY"
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+
+    - name: Comment on the pull request
+      if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        CODE: ${{ steps.check.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+        marker='<!-- portal-check -->'
+        body="$RUNNER_TEMP/portal-check-comment.md"
+        {
+          echo "$marker"
+          if [ "$CODE" = "1" ]; then
+            echo "**portal check couldn't run.**"
+            echo
+            echo '```'
+            tail -n 20 "$RUNNER_TEMP/portal-check.log"
+            echo '```'
+          else
+            cat "$RUNNER_TEMP/portal-check.md"
+          fi
+        } > "$body"
+        # GitHub's limit for a comment is 65,536 characters.
+        jq -Rs '{ body: (if length > 65000 then .[0:65000] + "\n\n(cut short; the full result is in the job summary)" else . end) }' < "$body" > "$body.json"
+        id="$(gh api --paginate "repos/$REPO/issues/$PR/comments" --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1)"
+        # A pull request from a fork gets a read-only token: the result stays in the job summary.
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" --input "$body.json" > /dev/null || echo "::warning::portal check couldn't update its comment (read-only token?)"
+        else
+          gh api -X POST "repos/$REPO/issues/$PR/comments" --input "$body.json" > /dev/null || echo "::warning::portal check couldn't comment (read-only token?)"
+        fi
+
+    - name: Result
+      shell: bash
+      env:
+        CODE: ${{ steps.check.outputs.exit-code }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        case "$CODE" in
+          0) echo "Nothing to act on." ;;
+          2) if [ "$FAIL_ON_FINDINGS" = "true" ]; then echo "::error::portal check found something to look at"; exit 1; fi
+             echo "::notice::portal check found something to look at" ;;
+          *) echo "::error::portal check couldn't run"; exit 1 ;;
+        esac
